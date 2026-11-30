@@ -2,7 +2,6 @@
 import { state, pkg } from '../store'
 import { GROUPS, TYPE_META, slotNameOf, scopeLabelOf, printSortedFiles } from '../data/packaging'
 import { renderOfd, paintOfdPage } from './ofd'
-import { PDFDocument } from 'pdf-lib'
 
 const isPdf = (name) => /\.pdf$/i.test(name)
 const isOfd = (name) => /\.ofd$/i.test(name)
@@ -65,6 +64,7 @@ export function mergeHeader() {
  * 返回 { blob, fileCount, pageCount, manifest, skipped }
  */
 export async function buildMergedPdf() {
+  const { PDFDocument } = await import('pdf-lib') // 按需加载（首屏用不到）
   const out = await PDFDocument.create()
   out.setTitle(`${state.meta.contest || 'XCPC'} 报销材料（${state.teamName || '未命名队'}）`)
   const manifest = []

@@ -4,7 +4,6 @@
    都没有就用包内原件现场合成（图片按 A4 排版 / PDF 无损拷页 / OFD 渲染为页图）；
    每队前插一页队名分隔页（canvas 画中文 → PNG），参赛费材料排最前。 */
 
-import { PDFDocument } from 'pdf-lib'
 import { readZipEntries } from './unzip.js'
 import { renderOfd } from './ofd.js'
 
@@ -96,7 +95,7 @@ async function dividerPage(out, title, sub) {
 }
 
 /** 单文件 → PDF 页（图片排 A4 / PDF 拷页 / OFD 渲染为页图）。返回 { added, note } */
-async function appendFile(out, name, bytes) {
+async function appendFile(out, name, bytes, PDFDocument) {
   const isPng = bytes[0] === 0x89 && bytes[1] === 0x50
   const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8
   if (/\.pdf$/i.test(name) || (bytes[0] === 0x25 && bytes[1] === 0x50)) {
@@ -153,6 +152,7 @@ async function ofdPageImages(ofd) {
  * 返回 { blob, pages, teams: [{team, pages, source}] , warnings }
  */
 export async function buildStationPrintPdf(stationName, zips, efFiles = []) {
+  const { PDFDocument } = await import('pdf-lib') // 按需加载（首屏用不到）
   const out = await PDFDocument.create()
   out.setTitle(`${stationName} 完整材料打印版`)
   const warnings = []
@@ -165,7 +165,7 @@ export async function buildStationPrintPdf(stationName, zips, efFiles = []) {
     for (const ef of efFiles) {
       try {
         const buf = new Uint8Array(await ef.file.arrayBuffer())
-        const r = await appendFile(out, ef.file.name, buf)
+        const r = await appendFile(out, ef.file.name, buf, PDFDocument)
         total += r.added
         if (r.note) warnings.push(`参赛费 ${ef.file.name}：${r.note}`)
       } catch (e) {
@@ -199,7 +199,7 @@ export async function buildStationPrintPdf(stationName, zips, efFiles = []) {
           if (skip.some((k) => e.name.includes(k))) continue
           if (e.data.length < 8) continue
           try {
-            const r = await appendFile(out, e.name, e.data)
+            const r = await appendFile(out, e.name, e.data, PDFDocument)
             teamPages += r.added
             if (r.note) warnings.push(`${teamName}/${e.name.split('/').pop()}：${r.note}`)
           } catch (err) {

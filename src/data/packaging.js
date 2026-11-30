@@ -5,7 +5,6 @@ import { readZipEntries, commonRoot } from '../utils/unzip'
 import { renderOfd, paintOfdPage } from '../utils/ofd'
 import { membersCSVString, sanitizeName } from '../utils/misc'
 import { buildApprovalDocxBlob, buildPayCheckDocxBlob } from './approval'
-import { PDFDocument } from 'pdf-lib'
 import { reportText, parseTodosSection } from './report'
 // 纯逻辑核心（分组/槽位/分类/检查）已抽到 core.js —— 服务器零依赖场景复用；此处转发并保留原导出面
 import * as Core from './core'
@@ -93,6 +92,8 @@ export function collectInvoiceFiles() {
  * PDF 材料原样无损合并；图片等比排版到 A4 页。返回 { blob, fileCount, pageCount }
  */
 export async function buildInvoicesPdf() {
+  // pdf-lib 约 400KB，首屏用不到，按需加载成独立 chunk
+  const { PDFDocument } = await import('pdf-lib')
   const out = await PDFDocument.create()
   out.setTitle(`${state.meta.contest || 'XCPC'} 报销发票汇总（${state.teamName || '未命名队'}）`)
   const items = collectInvoiceFiles()

@@ -2,10 +2,31 @@
 
 // 全篇文本提取在主线程完成（fake worker）：
 // 部分内嵌浏览器里 pdf.js 的真实 worker 会握手挂起，主线程模式实测稳定。
-import * as pdfjsLib from 'pdfjs-dist'
-import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs'
+//
+// pdf.js 本体 + worker 合计约 1.5MB（未压缩），首屏「选角色」完全用不到，所以不静态导入
+// （否则全打进主包，公网弱网下首屏要等好几秒），改为按需动态加载成独立 chunk；加载后缓存复用。
+let pdfjsReady = null
 
-globalThis.pdfjsWorker = pdfjsWorker
+/** 加载 pdf.js 并挂好主线程 worker；返回 pdfjsLib 模块。失败不缓存，下次调用重试 */
+export function loadPdfjs() {
+  if (!pdfjsReady) {
+    pdfjsReady = Promise.all([import('pdfjs-dist'), import('pdfjs-dist/build/pdf.worker.min.mjs')])
+      .then(([lib, worker]) => {
+        globalThis.pdfjsWorker = worker
+        return lib
+      })
+      .catch((e) => {
+        pdfjsReady = null
+        throw e
+      })
+  }
+  return pdfjsReady
+}
+
+/** 预加载（进材料页时后台拉取，等用户真正选文件时 chunk 已就位）；失败静默，真正用到时会再试 */
+export function preloadPdfjs() {
+  loadPdfjs().catch(() => {})
+}
 
 import { ocrImageToText } from './ocr'
 import { readZipEntries } from './unzip'
@@ -14,6 +35,7 @@ import { state, recogStats } from '../store'
 
 /** 提取 PDF 文本（最多前 5 页）；失败抛出异常 */
 export async function extractPdfText(file) {
+  const pdfjsLib = await loadPdfjs()
   const data = new Uint8Array(await file.arrayBuffer())
   const doc = await pdfjsLib.getDocument({ data }).promise
   let text = ''
@@ -28,6 +50,7 @@ export async function extractPdfText(file) {
 
 /** 扫描件 PDF：把某页的内嵌图片（整页扫描图）提取为 Blob；失败返回 null */
 async function extractPdfPageImage(file, pageNum) {
+  const pdfjsLib = await loadPdfjs()
   const data = new Uint8Array(await file.arrayBuffer())
   const doc = await pdfjsLib.getDocument({ data }).promise
   const page = await doc.getPage(pageNum)

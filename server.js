@@ -5,6 +5,8 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import zlib from 'node:zlib'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import * as Core from './src/data/core.js'
 import { sanitizeName, parseMembersCSV } from './src/utils/misc.js'
@@ -20,6 +22,81 @@ const DIST = path.join(__dirname, 'dist')
 const PORT = Number(process.env.PORT || 8080)
 const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '')
 const NUM_CTX = Number(process.env.OLLAMA_NUM_CTX || 8192)
+
+/* ---- 静态资源传输 ----
+   公网链路是 家庭宽带 → frp 隧道 → VPS，实测吞吐只有 ~300KB/s：未压缩的 2.4MB 主包要下 7~9 秒页面才开始渲染。
+   压缩必须在源站做——边缘（Caddy）再压也来不及，隧道里传的仍是不压缩的体积。
+   · br / gzip 按客户端 Accept-Encoding 协商；压缩走 libuv 线程池（异步），不阻塞同进程的 API 请求
+   · 结果按「文件 + mtime/size」缓存在内存，每个文件每个进程只压一次；启动后后台预热 dist/assets
+   · HTML 不压：Caddy 要在 HTML 正文里注入 ICP 备案页脚，压了就注不进去
+   · 内容哈希文件名的资源（vite 产物）缓存一年 immutable；其余保持一天；ETag + 304 供重新验证 */
+const COMPRESSIBLE = new Set(['.js', '.mjs', '.css', '.json', '.svg', '.txt', '.xml', '.map', '.wasm'])
+const COMPRESS_MAX = 64 * 1024 * 1024
+const brotliAsync = promisify(zlib.brotliCompress)
+const gzipAsync = promisify(zlib.gzip)
+const compressedCache = new Map() // 绝对路径 → { mtimeMs, size, br: Promise<Buffer>|null, gz: ... }
+
+/** 取（或创建）某文件的压缩结果；文件变更（mtime/size 变）自动失效。失败则 Promise 拒绝且不缓存 */
+function compressCached(file, stat, enc) {
+  let entry = compressedCache.get(file)
+  if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+    entry = { mtimeMs: stat.mtimeMs, size: stat.size, br: null, gz: null }
+    compressedCache.set(file, entry)
+  }
+  if (!entry[enc]) {
+    const src = fs.readFileSync(file)
+    const p =
+      enc === 'br'
+        ? brotliAsync(src, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+        : gzipAsync(src, { level: 9 })
+    p.catch(() => {
+      entry[enc] = null // 不缓存失败，下次请求重试；当前等待者收到拒绝后回退原文
+    })
+    entry[enc] = p
+  }
+  return entry[enc]
+}
+
+/** Accept-Encoding 协商：优先 br，其次 gzip；带 q=0 的视为不接受 */
+function acceptEncoding(req) {
+  const accepts = (name) => {
+    for (const part of String(req.headers['accept-encoding'] || '').split(',')) {
+      const [enc, ...params] = part.trim().toLowerCase().split(';')
+      if (enc !== name) continue
+      const q = params.map((x) => x.trim()).find((x) => x.startsWith('q='))
+      return !q || Number(q.slice(2)) > 0
+    }
+    return false
+  }
+  return accepts('br') ? 'br' : accepts('gzip') ? 'gzip' : null
+}
+
+/** 启动后后台预热 dist/assets 的压缩结果，首个访客不必等压缩（只预热小的构建产物，大文件按需压） */
+function warmCompression() {
+  const walk = (dir) => {
+    let names = []
+    try {
+      names = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const n of names) {
+      const p = path.join(dir, n.name)
+      if (n.isDirectory()) {
+        walk(p)
+        continue
+      }
+      if (!COMPRESSIBLE.has(path.extname(n.name).toLowerCase())) continue
+      try {
+        const st = fs.statSync(p)
+        if (st.size > COMPRESS_MAX) continue
+        compressCached(p, st, 'br')
+        compressCached(p, st, 'gzip')
+      } catch {}
+    }
+  }
+  setTimeout(() => walk(path.join(DIST, 'assets')), 300).unref()
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -182,34 +259,67 @@ process.on('exit', () => {
   usageFlush()
 })
 
-/** 极简使用统计：按天 PV（web/agent 分桶）+ 独立访客哈希数。不记路径、不存原始 IP
-    （每日随机盐 + sha256 截断，盐与哈希不落盘，落盘只有数字）。 */
+/** 极简使用统计（按北京时间的自然日）。只存数字：不记路径、不存原始 IP
+    （每日随机盐 + sha256 截断，盐与哈希不落盘）。
+    pv=全部请求；web/agent=按接口前缀分桶；bot=非浏览器客户端（探活、扫描器——线上实测有客户端
+    每 5 秒请求一次，不剔除的话 pv 全是它）；doc=浏览器打开页面的次数（文档加载，才算「人次」）；
+    uv=当日独立访客数（仅计浏览器客户端）。 */
 const USAGE_FILE = path.join(__dirname, 'usage-stats.json')
-const usage = { date: '', salt: '', pv: 0, web: 0, agent: 0, ips: new Set() }
+const usage = { date: '', salt: '', pv: 0, web: 0, agent: 0, bot: 0, doc: 0, baseUv: 0, ips: new Set() }
 let usageDays = {}
 try {
   usageDays = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8')).days || {}
 } catch {}
+const beijingToday = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+const usageSnapshot = () => ({
+  pv: usage.pv,
+  web: usage.web,
+  agent: usage.agent,
+  bot: usage.bot,
+  doc: usage.doc,
+  uv: usage.baseUv + usage.ips.size,
+})
 function usageRotate(today) {
-  if (usage.date) usageDays[usage.date] = { pv: usage.pv, web: usage.web, agent: usage.agent, uv: usage.ips.size }
+  if (usage.date) usageDays[usage.date] = usageSnapshot()
+  const saved = usage.date === today ? null : usageDays[today]
   usage.date = today
   usage.salt = crypto.randomBytes(8).toString('hex')
-  usage.pv = usage.web = usage.agent = 0
+  // 重启后接续当天已累计的数字（旧进程的访客哈希带旧盐、已无法续算，只能作基数再加新访客）。
+  // 不接续的话，新进程落盘会把当天此前的计数整段覆盖掉。
+  usage.pv = saved?.pv || 0
+  usage.web = saved?.web || 0
+  usage.agent = saved?.agent || 0
+  usage.bot = saved?.bot || 0
+  usage.doc = saved?.doc || 0
+  usage.baseUv = saved?.uv || 0
   usage.ips = new Set()
 }
+/** 像不像真人用的浏览器：探活、扫描器、自动化脚本不算 */
+function looksLikeBrowser(req) {
+  const ua = String(req.headers['user-agent'] || '')
+  return (
+    /^Mozilla\/.*\b(?:Gecko|Chrome|Safari|Firefox|Edg|OPR)\b/i.test(ua) &&
+    !/bot|spider|crawl|curl|wget|python|go-http|okhttp|headless|monitor|uptime|scan|fetch|preview|lighthouse/i.test(ua)
+  )
+}
 function usageTouch(req) {
-  const today = new Date().toISOString().slice(0, 10)
+  const today = beijingToday()
   if (usage.date !== today) usageRotate(today)
   usage.pv++
   const url = req.url || '/'
   if (url.startsWith('/api/agent')) usage.agent++
   else if (!url.startsWith('/v1/')) usage.web++
+  if (!looksLikeBrowser(req)) {
+    usage.bot++
+    return
+  }
   const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || ''
   if (ip) usage.ips.add(crypto.createHash('sha256').update(usage.salt + ip).digest('hex').slice(0, 16))
 }
 function usageFlush() {
+  if (!usage.date) return // 还没有请求，不写（否则落一个空日期键）
   const days = { ...usageDays }
-  days[usage.date] = { pv: usage.pv, web: usage.web, agent: usage.agent, uv: usage.ips.size }
+  days[usage.date] = usageSnapshot()
   try {
     fs.writeFileSync(USAGE_FILE + '.tmp', JSON.stringify({ days }))
     fs.renameSync(USAGE_FILE + '.tmp', USAGE_FILE) // 原子写（非原子 writeFile 曾写截断存档）
@@ -1270,7 +1380,7 @@ const server = http.createServer(async (req, res) => {
 
 
 // ---- 静态文件（dist/）----
-    if (req.method === 'GET') {
+    if (req.method === 'GET' || req.method === 'HEAD') {
       let rel = pathname === '/' ? '/index.html' : pathname
       let file = path.normalize(path.join(DIST, rel))
       if (!file.startsWith(DIST)) {
@@ -1285,10 +1395,45 @@ const server = http.createServer(async (req, res) => {
         return
       }
       const ext = path.extname(file).toLowerCase()
-      send(res, 200, fs.readFileSync(file), {
+      const stat = fs.statSync(file)
+      // vite 产物带内容哈希文件名（内容变则文件名变）→ 可永久缓存
+      const hashed = /-[A-Za-z0-9_-]{8}\.\w+$/.test(path.basename(file))
+      const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}`
+      const headers = {
         'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=86400',
-      })
+        'Cache-Control': ext === '.html' ? 'no-cache' : hashed ? 'public, max-age=31536000, immutable' : 'public, max-age=86400',
+        ETag: etag,
+        Vary: 'Accept-Encoding',
+      }
+      if (req.method === 'GET' && ext === '.html' && looksLikeBrowser(req)) usage.doc++ // 真人打开页面（文档加载）才算「人次」
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { 'Access-Control-Allow-Origin': '*', ...headers })
+        res.end()
+        return
+      }
+      let body = null
+      let length = stat.size
+      // HTML 不压缩（见 COMPRESSIBLE 上方说明：Caddy 要往正文注入 ICP 页脚）
+      if (COMPRESSIBLE.has(ext) && stat.size <= COMPRESS_MAX) {
+        const enc = acceptEncoding(req)
+        if (enc) {
+          try {
+            body = await compressCached(file, stat, enc)
+            headers['Content-Encoding'] = enc
+            length = body.length
+          } catch {
+            body = null // 压缩失败回退原文
+          }
+        }
+      }
+      headers['Content-Length'] = String(length)
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Access-Control-Allow-Origin': '*', ...headers })
+        res.end()
+        return
+      }
+      if (!body) body = fs.readFileSync(file)
+      send(res, 200, body, headers)
       return
     }
 
@@ -1304,4 +1449,5 @@ server.listen(PORT, '0.0.0.0', () => {
       `[deploy] 静态目录: ${DIST}\n` +
       `[deploy] 识别代理: POST /v1/chat/completions → ${OLLAMA_URL} (num_ctx ${NUM_CTX})`,
   )
+  warmCompression()
 })

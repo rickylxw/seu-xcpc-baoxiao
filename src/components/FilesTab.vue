@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { state, pkg, showToast, recogStats, previewFile, filesUi, stationState } from '../store'
+import { state, pkg, showToast, recogStats, previewFile, filesUi, stationState, ui } from '../store'
 import {
   GROUPS,
   TYPE_META,
@@ -20,10 +20,19 @@ import {
 import { readZipEntries } from '../utils/unzip'
 import { parseMembersCSV } from '../utils/misc'
 import { downloadBlob, sanitizeName, isPreviewableName } from '../utils/misc'
+
+// pdf.js 体积大（本体+worker 约 1.5MB）：首屏不加载，进材料页时后台预取
+watch(
+  () => ui.tab,
+  (t) => {
+    if (t === 'files') preloadPdfjs()
+  },
+  { immediate: true },
+)
 import { parseTodosSection } from '../data/report'
 import { buildMergedPdf, mergeHeader } from '../utils/mergePrint'
 import { fetchModelList } from '../utils/serverRecog'
-import { recognizeInto } from '../utils/pdfText'
+import { recognizeInto, preloadPdfjs } from '../utils/pdfText'
 import LegCard from './LegCard.vue'
 
 // 视图模式放 store（filesUi）：向导步骤可远程切换（负责人 l2 自动切「赛站汇总」）
